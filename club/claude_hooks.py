@@ -89,9 +89,16 @@ class TranscriptUsage:
         self.by_id: dict[str, dict] = {}
         self.model: str | None = None
         self.last_context = 0
+        # update() runs on worker threads while _put() reads totals under the tracker lock:
+        # without this, two reads can advance the offset twice and totals() can hit "dict changed size"
+        self.lock = threading.Lock()
 
     def update(self) -> None:
-        if not self.path.exists():
+        with self.lock:
+            self._update()
+
+    def _update(self) -> None:
+        if not self.path.is_file():
             return
         with self.path.open("rb") as f:
             f.seek(self.offset)
@@ -118,7 +125,9 @@ class TranscriptUsage:
 
     def totals(self) -> tuple[int, int]:
         tin = tout = 0
-        for u in self.by_id.values():
+        with self.lock:
+            usages = list(self.by_id.values())
+        for u in usages:
             tin += sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
             tout += int(u.get("output_tokens") or 0)
         return tin, tout
@@ -154,6 +163,7 @@ class Session:
     transcript_read_at: float = 0.0
     children: list["Session"] = field(default_factory=list)
     child_count: int = 0
+    tool_use_id: str | None = None  # for a subagent: the Task/Agent call that started it
 
 
 class ClaudeTracker:
@@ -195,7 +205,7 @@ class ClaudeTracker:
                 s.started_at, s.done_at, s.took, s.errors_in_row = now, None, None, 0
                 self._set(s, "working", now, title="Thinking…", sub="")
             elif name == "PreToolUse" and tool in SUBAGENT_TOOLS:
-                self._spawn_child(s, inp, now)
+                self._spawn_child(s, inp, now, ev.get("tool_use_id"))
             elif name == "PreToolUse":
                 target = s.children[-1] if s.children else s
                 target.last_event = now
@@ -203,7 +213,7 @@ class ClaudeTracker:
                 title, sub = tool_summary(tool, inp)
                 self._set(target, "working", now, title=title, sub=sub)
             elif name in ("PostToolUse", "PostToolUseFailure") and tool in SUBAGENT_TOOLS:
-                self._finish_child(s, now)
+                self._finish_child(s, now, ev.get("tool_use_id"))
             elif name in ("PostToolUse", "PostToolUseFailure"):
                 target = s.children[-1] if s.children else s
                 target.last_event = now
@@ -226,7 +236,9 @@ class ClaudeTracker:
                     self._set(s, "waiting", now, title="Needs your permission" if "permission" in msg.lower() else "Needs you",
                               sub=one_line(msg, 80), chip="Waiting on you")
             elif name == "SubagentStop":
-                if s.children:
+                # PostToolUse for the Task call follows and names its tool_use_id. With several subagents
+                # in flight we can't tell which one stopped, so only finish early when there's just one.
+                if len(s.children) == 1:
                     self._finish_child(s, now)
             elif name == "Stop":
                 s.done_at = now
@@ -248,7 +260,8 @@ class ClaudeTracker:
                 self._watch(s, now)
                 if s.state == "social" and s.mood == "brag" and s.done_at and now - s.done_at > DONE_TO_IDLE_S:
                     self._set(s, "idle", now, title="Waiting for your next prompt", sub="")
-                if s.state == "idle" and now - s.last_event > FORGET_IDLE_S:
+                # any state, not only idle: a killed session never sends SessionEnd and would stay "down" forever
+                if now - s.last_event > FORGET_IDLE_S:
                     self._end(s.sid)
                     continue
                 self._publish(s)
@@ -278,20 +291,31 @@ class ClaudeTracker:
             s.state_since = now
         s.state, s.mood, s.title, s.sub, s.chip = state, mood, title, sub, chip
 
-    def _spawn_child(self, s: Session, inp: dict, now: float) -> None:
+    def _spawn_child(self, s: Session, inp: dict, now: float, tool_use_id: object = None) -> None:
         s.child_count += 1
         kind = str(inp.get("subagent_type") or "subagent")
         c = Session(sid=s.sid, aid=f"{s.aid}:{s.child_count}", name=f"claude · {kind}", parent=s,
-                    task=one_line(inp.get("description") or inp.get("prompt"), 300), started_at=now, state_since=now, last_event=now)
+                    task=one_line(inp.get("description") or inp.get("prompt"), 300), started_at=now, state_since=now, last_event=now,
+                    tool_use_id=str(tool_use_id) if tool_use_id else None)
         self._set(c, "working", now, title="Starting up", sub=one_line(inp.get("description"), 60))
         s.children.append(c)
         self._set(s, "social", now, mood="watch", title="Waiting on its subagent", sub=one_line(inp.get("description"), 60),
                   chip="Waiting on subagent")
 
-    def _finish_child(self, s: Session, now: float) -> None:
+    def _finish_child(self, s: Session, now: float, tool_use_id: object = None) -> None:
         if not s.children:
             return
-        c = s.children.pop()
+        if tool_use_id:
+            match = [c for c in s.children if c.tool_use_id == str(tool_use_id)]
+            if match:
+                c = match[0]
+            elif any(c.tool_use_id for c in s.children):
+                return  # its child already finished on SubagentStop; don't take a running sibling down with it
+            else:
+                c = s.children[-1]
+            s.children.remove(c)
+        else:
+            c = s.children.pop()
         c.done_at, c.took = now, now - c.started_at
         self._set(c, "social", now, mood="brag", title="Finished", sub=one_line(c.task, 70), chip="Done · bragging")
         self._put(c)

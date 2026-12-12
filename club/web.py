@@ -93,6 +93,9 @@ def make_handler(app):
 
         def _body(self) -> dict:
             n = int(self.headers.get("Content-Length") or 0)
+            if n < 0:
+                # rfile.read(-1) would block until the client hangs up and skip the MAX_BODY cap
+                raise ValueError("Bad Content-Length")
             if n > MAX_BODY:
                 raise ValueError("Too large")
             raw = self.rfile.read(n) if n else b"{}"
