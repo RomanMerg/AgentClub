@@ -15,12 +15,34 @@ class NetError(Exception):
         self.status = status
 
 
+_SAFE_ON_REDIRECT = {"user-agent", "accept"}
+
+
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib copies every request header to the redirect target, API keys included.
+    Keep the keys only when the redirect stays on the same scheme, host and port."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is None:
+            return None
+        old_u, new_u = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(new.full_url)
+        if (old_u.scheme, old_u.netloc) != (new_u.scheme, new_u.netloc):
+            for k in list(new.headers):
+                if k.lower() not in _SAFE_ON_REDIRECT:
+                    del new.headers[k]
+        return new
+
+
+_opener = urllib.request.build_opener(_SameHostRedirect)
+
+
 def get(url: str, headers: dict | None = None, timeout: float = 8) -> tuple[int, bytes, float]:
     """Returns (status, body, milliseconds). Raises NetError only when the server can't be reached."""
     req = urllib.request.Request(url, headers={"User-Agent": "agent-club/0.1", **(headers or {})})
     t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.read(5_000_000), (time.monotonic() - t0) * 1000
     except urllib.error.HTTPError as e:
         body = e.read(100_000) if e.fp else b""

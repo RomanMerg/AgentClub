@@ -103,20 +103,25 @@ class N8n:
             self.workflows = (net.get_json(f"{base}/api/v1/workflows?limit=250", headers) or {}).get("data") or []
             self.workflows_at = now
         executions = (net.get_json(f"{base}/api/v1/executions?limit=100", headers) or {}).get("data") or []
+        # only keep details for executions n8n still lists; the cache used to grow for as long as the server ran
+        listed = {str(ex.get("id")) for ex in executions}
+        self.error_cache = {k: v for k, v in self.error_cache.items() if k in listed}
         for ex in executions:
             eid = str(ex.get("id"))
             if ex.get("status") in ("error", "crashed") and eid not in self.error_cache:
                 stopped = parse_ts(ex.get("stoppedAt"))
                 if stopped and now - stopped < N8N_ERROR_WINDOW_S:
-                    self.error_cache[eid] = self._error_detail(base, headers, eid)
+                    detail = self._error_detail(base, headers, eid)
+                    if detail is not None:  # a failed lookup is retried on the next poll instead of cached as blank
+                        self.error_cache[eid] = detail
         return map_n8n(self.workflows, executions, now, self.error_cache)
 
     @staticmethod
-    def _error_detail(base: str, headers: dict, eid: str) -> tuple[str, str]:
+    def _error_detail(base: str, headers: dict, eid: str) -> tuple[str, str] | None:
         try:
             ex = net.get_json(f"{base}/api/v1/executions/{quote(eid)}?includeData=true", headers) or {}
         except net.NetError:
-            return "", ""
+            return None
         result = ((ex.get("data") or {}).get("resultData") or {})
         err = result.get("error") or {}
         return str(err.get("message") or ""), str(result.get("lastNodeExecuted") or err.get("node", {}).get("name") or "")
@@ -167,7 +172,8 @@ def map_trace(trace: dict, observations: list[dict], now: float, prefix: str, cr
     errored = [o for o in observations if o.get("level") == "ERROR"]
     latest = max(observations, key=lambda o: parse_ts(o.get("startTime")) or 0, default=None)
     if errored:
-        e = errored[-1]
+        # the v2 API lists newest first, so errored[-1] was the oldest error; pick by time instead
+        e = max(errored, key=lambda o: parse_ts(o.get("startTime")) or 0)
         msg = str(e.get("statusMessage") or "")
         if "429" in msg or "rate limit" in msg.lower():
             return {**base, "state": "waiting", "title": "Rate limited (429)", "sub": short(e.get("name"), 50), "chip": "Waiting on API"}

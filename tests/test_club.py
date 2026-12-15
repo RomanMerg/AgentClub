@@ -112,6 +112,31 @@ class ClaudeHooksTest(unittest.TestCase):
         self.tr.tick()
         self.assertIsNone(self.agent("claude:s1:1"))
 
+    def test_parallel_subagents_finish_by_tool_use_id(self):
+        self.ev("UserPromptSubmit", prompt="audit")
+        self.ev("PreToolUse", tool_name="Task", tool_use_id="t1", tool_input={"subagent_type": "a", "description": "one"})
+        self.ev("PreToolUse", tool_name="Task", tool_use_id="t2", tool_input={"subagent_type": "b", "description": "two"})
+        # the first subagent stops: SubagentStop is ambiguous with two in flight, PostToolUse names it
+        self.ev("SubagentStop")
+        self.ev("PostToolUse", tool_name="Task", tool_use_id="t1", tool_response={})
+        self.assertEqual(self.agent("claude:s1:1")["mood"], "brag")
+        self.assertEqual(self.agent("claude:s1:2")["state"], "working")  # the sibling keeps running
+        self.assertEqual(self.agent()["mood"], "watch")
+        # the last one: SubagentStop finishes it, the PostToolUse that follows must not touch anything else
+        self.ev("SubagentStop")
+        self.ev("PostToolUse", tool_name="Task", tool_use_id="t2", tool_response={})
+        self.assertEqual(self.agent("claude:s1:2")["mood"], "brag")
+        self.assertEqual(self.agent()["state"], "working")
+
+    def test_session_without_session_end_is_forgotten_in_any_state(self):
+        self.ev("UserPromptSubmit", prompt="x")
+        self.clock.t += 301
+        self.tr.tick()
+        self.assertEqual(self.agent()["state"], "down")
+        self.clock.t += 3 * 3600
+        self.tr.tick()
+        self.assertIsNone(self.agent())
+
     def test_three_failures_in_a_row_is_error(self):
         self.ev("UserPromptSubmit", prompt="x")
         for _ in range(3):
@@ -196,6 +221,10 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(stale["state"], "down")
         failed = map_trace(tr, [{**gen, "level": "ERROR", "statusMessage": "429 Too Many Requests"}], now, "advisor", None)
         self.assertEqual(failed["state"], "waiting")
+        # v2 lists newest first: the newest error is the headline, not the oldest
+        old_err = {**gen, "name": "old_step", "level": "ERROR", "statusMessage": "boom", "startTime": iso(now - 15)}
+        new_err = {**gen, "name": "new_step", "level": "ERROR", "statusMessage": "bang", "startTime": iso(now - 2)}
+        self.assertEqual(map_trace(tr, [new_err, old_err], now, "advisor", None)["title"], "new_step failed")
         done = map_trace({**tr, "output": "answer"}, [{**gen, "endTime": iso(now - 3)}], now, "advisor", None)
         self.assertEqual((done["state"], done["mood"]), ("social", "brag"))
         self.assertIsNone(map_trace({**tr, "output": "a"}, [{**gen, "startTime": iso(now - 3700), "endTime": iso(now - 3600)}], now, "advisor", None))
